@@ -1,0 +1,173 @@
+name: Build Offline Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Accept Android SDK Licenses & Ensure SDK + NDK
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          if [ ! -d "$ANDROID_HOME/ndk" ] || [ -z "$(ls -A "$ANDROID_HOME/ndk" 2>/dev/null)" ]; then
+            "$SDKMANAGER" "ndk;26.3.11579264"
+          fi
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.5'
+
+      - name: Cache NDK-compiled PHP CLI (ARM64 Bionic)
+        id: cache-php
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a/libphp_cli.so
+          key: php-ndk-8.3.14-arm64-v1
+
+      - name: Cross-Compile PHP 8.3 + SQLite3 for Android ARM64 (Bionic)
+        if: steps.cache-php.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          sudo apt-get update && sudo apt-get install -y autoconf bison re2c pkg-config make
+
+          NDK_DIR="${ANDROID_NDK_LATEST_HOME:-$(find "$ANDROID_HOME/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)}"
+          echo "Using NDK: $NDK_DIR"
+          TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          export AR="$TOOLCHAIN/bin/llvm-ar"
+          export CC="$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          export CXX="$TOOLCHAIN/bin/aarch64-linux-android24-clang++"
+          export LD="$TOOLCHAIN/bin/ld"
+          export RANLIB="$TOOLCHAIN/bin/llvm-ranlib"
+          export STRIP="$TOOLCHAIN/bin/llvm-strip"
+
+          PREFIX="/tmp/android-arm64-deps"
+          mkdir -p "$PREFIX" /tmp/src
+          cd /tmp/src
+
+          # 1. Build static SQLite3 for Android ARM64
+          curl -fsSL https://www.sqlite.org/2024/sqlite-autoconf-3460100.tar.gz -o sqlite.tar.gz
+          tar -xzf sqlite.tar.gz
+          cd sqlite-autoconf-3460100
+          CFLAGS="-O2 -fPIC" ./configure \
+            --host=aarch64-linux-android \
+            --prefix="$PREFIX" \
+            --enable-static \
+            --disable-shared
+          make -j$(nproc)
+          make install
+
+          # 2. Build PHP 8.3 CLI (with built-in server, session, PDO SQLite, mbstring)
+          cd /tmp/src
+          curl -fsSL https://www.php.net/distributions/php-8.3.14.tar.gz -o php.tar.gz
+          tar -xzf php.tar.gz
+          cd php-8.3.14
+
+          export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
+          export SQLITE_CFLAGS="-I$PREFIX/include"
+          export SQLITE_LIBS="-L$PREFIX/lib -lsqlite3"
+          export ac_cv_func_getaddrinfo=yes
+          export ac_cv_c_bigendian_php=no
+          export ac_cv_func_res_nsearch=no
+          export ac_cv_func_res_search=no
+          export ac_cv_func_dn_expand=no
+          export ac_cv_func_dn_skipname=no
+          export ac_cv_func_mblen=no
+          export ac_cv_func_mbrlen=yes
+          export ac_cv_have_decl_isfinite=yes
+          export ac_cv_have_decl_isnan=yes
+          export ac_cv_have_decl_isinf=yes
+
+          # Provide Android Bionic API 24 shims for getdtablesize & mblen
+          cat << 'EOF' > /tmp/android_compat.c
+          #include <unistd.h>
+          #include <wchar.h>
+          int getdtablesize(void) { return (int)sysconf(_SC_OPEN_MAX); }
+          int mblen(const char *s, size_t n) { return s ? (int)mbrlen(s, n, NULL) : 0; }
+          EOF
+          $CC -O2 -fPIE -c /tmp/android_compat.c -o /tmp/android_compat.o
+
+          CFLAGS="-O2 -fPIE -Wno-implicit-function-declaration" LDFLAGS="-pie /tmp/android_compat.o" ./configure \
+            --host=aarch64-linux-android \
+            --target=aarch64-linux-android \
+            --prefix=/system \
+            --disable-all \
+            --enable-cli \
+            --enable-session \
+            --enable-ctype \
+            --enable-filter \
+            --enable-mbstring \
+            --disable-mbregex \
+            --enable-pdo \
+            --with-pdo-sqlite="$PREFIX" \
+            --with-sqlite3="$PREFIX" \
+            --disable-cgi \
+            --disable-phpdbg \
+            --without-pear
+
+          # Disable desktop-only DNS resolver & mblen macros unsupported in Android Bionic
+          sed -i -E 's/^#define (HAVE_RES_NSEARCH|HAVE_RES_NDESTROY|HAVE_RES_SEARCH|HAVE_DNS_SEARCH_FUNC|HAVE_FULL_DNS_FUNCS|HAVE_DN_EXPAND|HAVE_DN_SKIPNAME|HAVE_MBLEN)\b.*/\/* #undef \1 *\//' main/php_config.h
+
+          make -j$(nproc)
+          $STRIP sapi/cli/php
+
+          mkdir -p "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a"
+          cp sapi/cli/php "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/libphp_cli.so"
+          chmod +x "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/libphp_cli.so"
+          ls -lh "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/libphp_cli.so"
+
+      - name: Package Kiryana PHP & Offline Assets into Android assets/www
+        run: |
+          mkdir -p android/app/src/main/assets/www
+          rsync -av \
+            --exclude='.git' \
+            --exclude='.github' \
+            --exclude='android' \
+            --exclude='backups' \
+            --exclude='database/*.db*' \
+            --exclude='*.log' \
+            ./ android/app/src/main/assets/www/
+          echo '{"commit":"'"${GITHUB_SHA}"'"}' > version.json
+          cp version.json android/app/src/main/assets/www/ota_version.json
+          (cd android/app/src/main/assets/www && zip -r "${GITHUB_WORKSPACE}/www-update.zip" .)
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Upload Bakery Karkhana APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BakeryKarkhana-Offline-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Publish Rolling OTA Release (latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest Build (Auto-Update)
+          prerelease: true
+          make_latest: true
+          files: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            www-update.zip
+            version.json
